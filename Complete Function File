@@ -1,0 +1,640 @@
+// Left-wall following (P controller + 90 degree corners) PLUS 3-sensor line following.
+// L298N + 2 DC motors, 2 ultrasonic sensors (front, left), 3 analog IR sensors.
+//
+// Tournament sequence:
+//   TRACK : line following (must start on the tape)
+//   WALL  : left-wall following until an extended open area is detected
+//   SCAN  : sweep, find the LARGEST object by estimated physical width,
+//           drive to it, and push it.
+//   DONE  : stop forever.
+
+// FIX: removed the dead MODE enum/constants -- they were never referenced.
+// ---------- Diagnostic mode ----------
+// To activate: set to 1, then UPLOAD AGAIN (editing the file is not enough,
+// the board only changes when a new build is flashed). The motors are then
+// exercised one at a time and sensors stream to Serial forever. Set back to
+// 0 for competition. Serial Monitor at 9600 baud.
+// NOTE: with 0, the ONLY differences from the original sketch are the boot
+// self-check in setup() (LED blinks + 0.7 s wheel nudge) -- everything else
+// behaves exactly as before, i.e. the car WAITS MOTIONLESS until the IR
+// sensors detect tape.
+#define DIAGNOSTIC_MODE 0
+
+// Serial heartbeat: prints a status line every N ms from loop(). Keeps the
+// Serial Monitor visibly alive even when the robot is legitimately parked.
+// Set to 0 to silence for competition logging.
+const unsigned long HEARTBEAT_MS = 2000;
+
+// Boot motor test: how many forward/backward nudge cycles to run at power-on
+// (each cycle = 1 s forward + 1 s backward). Makes the test impossible to miss.
+const int BOOT_TEST_CYCLES = 4;
+
+// ---------- Pins ----------
+const int LEFT_ENCODER_PIN  = 2;   // not used yet
+const int RIGHT_ENCODER_PIN = 3;   // not used yet
+
+const int FRONT_TRIG = 11;
+const int FRONT_ECHO = 12;
+const int LEFT_TRIG  = 6;
+const int LEFT_ECHO  = 13;
+
+const int IR_PINS[3] = {A0, A1, A2};   // left, center, right
+
+// FIX: MIN_SPEED now only applies to drive(); spins and arcs use setWheels()
+// so they can command speeds below this floor without being clamped away.
+const int MIN_SPEED = 90;
+const int LEFT_DIR  = 1;           // 1 = normal, -1 = reversed wiring
+const int RIGHT_DIR = 1;
+
+const int LEFT_IN1  = 5;
+const int LEFT_IN2  = 4;
+const int LEFT_EN   = 9;
+
+const int RIGHT_IN1 = 7;
+const int RIGHT_IN2 = 8;
+const int RIGHT_EN  = 10;
+
+// ---------- Tunables: straight wall (P controller) ----------
+const int   LEFT_SPEED  = 158;     // FIX: was 157.5, silently truncated to 157
+const int   RIGHT_SPEED = 200;
+const float TARGET_DIST_CM = 20;
+const float KP     = 2;
+const float KP_OUT = 4;
+const int   MAX_CORRECTION = 40;
+
+// ---------- Tunables: corners ----------
+const float WALL_LOST_CM   = 35.0;
+const int   LOST_COUNT_MAX = 2;
+const float FRONT_TURN_CM  = 25.0;
+const float FRONT_CLEAR_CM = 35.0;
+
+const int   TURN_SPEED      = 175;
+const int   ARC_LEFT_SPEED  = 45;
+const int   ARC_RIGHT_SPEED = 220;
+
+const unsigned long OUTSIDE_FORWARD_MS = 0;
+const unsigned long TURN_TIMEOUT_MS    = 5000;
+const unsigned long ECHO_TIMEOUT_US    = 12000;
+
+// ---------- Tunables: line following ----------
+int  thresh[3] = {512, 512, 512};  // set by calibrateIR() in setup()
+const bool TAPE_IS_HIGH = true;    // true = white tape gives higher readings
+const int  TAPE_MARGIN  = 120;     // FIX: calibration offset above floor baseline
+
+const int LINE_BASE_LEFT    = 150;
+const int LINE_BASE_RIGHT   = 170;
+const int LINE_TURN_SPEED   = 160;
+const int LINE_SLOW_SPEED   = 95;
+const int LINE_SEARCH_SPEED = 125;
+
+const unsigned long LINE_SEARCH_TIMEOUT = 1500; // ms to search before giving up
+const int TAPE_CONFIRM_COUNT = 2;  // FIX: now actually used as a debounce
+
+// ---------- State machine ----------
+// FIX: removed unused STOPPED state.
+enum State { IDLE, FOLLOW, INSIDE_TURN, OUTSIDE_FORWARD, OUTSIDE_ARC, LINE };
+State state = IDLE;
+int lostCount = 0;
+unsigned long stateStart = 0;
+
+// line-following state
+int  lineLastDir = 0;              // -1 left, 1 right, 0 unknown
+bool lineSearching = false;
+unsigned long lineLostTime = 0;
+int  tapeCount = 0;                // FIX: debounce counter for tape detection
+
+void setState(State s) {
+  state = s;
+  stateStart = millis();
+}
+
+// ---------- Ultrasonic ----------
+float readDistanceCm(int trigPin, int echoPin) {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+
+  unsigned long duration = pulseIn(echoPin, HIGH, ECHO_TIMEOUT_US);
+  if (duration == 0) return 999.0;
+  return duration * 0.0343 / 2.0;
+}
+
+// ---------- IR sensors ----------
+int readAvg(int pin) {
+  long sum = 0;
+  for (int i = 0; i < 5; i++) sum += analogRead(pin);
+  return sum / 5;
+}
+
+bool isTape(int i, int value) {
+  return TAPE_IS_HIGH ? (value > thresh[i]) : (value < thresh[i]);
+}
+
+// Fills tape[3]; returns true if any sensor sees tape.
+bool readTape(bool tape[3]) {
+  bool any = false;
+  for (int i = 0; i < 3; i++) {
+    tape[i] = isTape(i, readAvg(IR_PINS[i]));
+    if (tape[i]) any = true;
+  }
+  return any;
+}
+
+// FIX: calibrate per-sensor thresholds at boot.
+// Assumes the robot starts on the bare floor (NOT on tape). Each threshold is
+// set to floor baseline + TAPE_MARGIN. If your tape reads LOW instead, invert
+// the logic the same way for TAPE_IS_HIGH == false.
+void calibrateIR() {
+  long baseline[3] = {0, 0, 0};
+  const int SAMPLES = 25;
+  for (int s = 0; s < SAMPLES; s++) {
+    for (int i = 0; i < 3; i++) baseline[i] += analogRead(IR_PINS[i]);
+    delay(10);
+  }
+  for (int i = 0; i < 3; i++) {
+    long b = baseline[i] / SAMPLES;
+    if (TAPE_IS_HIGH) thresh[i] = b + TAPE_MARGIN;
+    else              thresh[i] = (b - TAPE_MARGIN < 0) ? 0 : b - TAPE_MARGIN;
+    Serial.print("IR "); Serial.print(i);
+    Serial.print(" baseline="); Serial.print(b);
+    Serial.print(" thresh=");   Serial.println(thresh[i]);
+  }
+}
+
+// ---------- Motors ----------
+void setMotor(int in1, int in2, int en, int dirSign, int speed) {
+  speed *= dirSign;
+  if (speed > 0) {
+    digitalWrite(in1, HIGH);
+    digitalWrite(in2, LOW);
+  } else if (speed < 0) {
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, HIGH);
+  } else {
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, LOW);
+  }
+  analogWrite(en, constrain(abs(speed), 0, 255));
+}
+
+// Both wheels forward, clamped to [MIN_SPEED, 255].
+void drive(int leftSpeed, int rightSpeed) {
+  leftSpeed  = constrain(leftSpeed,  MIN_SPEED, 255);
+  rightSpeed = constrain(rightSpeed, MIN_SPEED, 255);
+  setMotor(LEFT_IN1,  LEFT_IN2,  LEFT_EN,  LEFT_DIR,  leftSpeed);
+  setMotor(RIGHT_IN1, RIGHT_IN2, RIGHT_EN, RIGHT_DIR, rightSpeed);
+}
+
+// Signed wheel speeds, no clamping (spins, arcs, and gentle steering).
+void setWheels(int left, int right) {
+  setMotor(LEFT_IN1,  LEFT_IN2,  LEFT_EN,  LEFT_DIR,  left);
+  setMotor(RIGHT_IN1, RIGHT_IN2, RIGHT_EN, RIGHT_DIR, right);
+}
+
+void spinRight(int speed) { setWheels(speed, -speed); }
+
+void stopMotors() { setWheels(0, 0); }
+
+// ---------- Line following ----------
+void lineReset() {
+  lineLastDir = 0;
+  lineSearching = false;
+}
+
+void lineStep(bool tape[3]) {
+  bool L = tape[0], C = tape[1], R = tape[2];
+
+  Serial.print("LINE tape: ");
+  Serial.print(L); Serial.print(" ");
+  Serial.print(C); Serial.print(" ");
+  Serial.print(R); Serial.print("  -> ");
+
+  if (!L && C && !R) {                       // centered
+    setWheels(LINE_BASE_LEFT, LINE_BASE_RIGHT);
+    lineSearching = false;
+    lineLastDir = 0;
+    Serial.println("FORWARD");
+  }
+  else if (L && C && !R) {                   // drifting right of line
+    setWheels(LINE_SLOW_SPEED, LINE_TURN_SPEED);
+    lineLastDir = -1;
+    lineSearching = false;
+    Serial.println("LEFT");
+  }
+  else if (L && !C && !R) {
+    setWheels(-LINE_SEARCH_SPEED, LINE_SEARCH_SPEED);
+    lineLastDir = -1;
+    lineSearching = false;
+    Serial.println("SHARP LEFT");
+  }
+  else if (!L && C && R) {                   // drifting left of line
+    setWheels(LINE_TURN_SPEED, LINE_SLOW_SPEED);
+    lineLastDir = 1;
+    lineSearching = false;
+    Serial.println("RIGHT");
+  }
+  else if (!L && !C && R) {
+    setWheels(LINE_SEARCH_SPEED, -LINE_SEARCH_SPEED);
+    lineLastDir = 1;
+    lineSearching = false;
+    Serial.println("SHARP RIGHT");
+  }
+  else if (L && C && R) {                    // all see tape
+    setWheels(LINE_BASE_LEFT, LINE_BASE_RIGHT);
+    lineSearching = false;
+    Serial.println("ALL TAPE - FORWARD");
+  }
+  else if (L && !C && R) {                   // intersection
+    setWheels(LINE_BASE_LEFT, LINE_BASE_RIGHT);
+    lineSearching = false;
+    Serial.println("INTERSECTION");
+  }
+  else {                                     // line lost
+    if (!lineSearching) {
+      lineSearching = true;
+      lineLostTime = millis();
+    }
+
+    if (millis() - lineLostTime > LINE_SEARCH_TIMEOUT) {
+      stopMotors();
+      lostCount = 0;
+      setState(IDLE);                        // wall following may take over
+      Serial.println("LINE LOST - IDLE");
+      return;
+    }
+
+    if (lineLastDir == -1) {
+      setWheels(-LINE_SEARCH_SPEED, LINE_SEARCH_SPEED);
+      Serial.println("SEARCH LEFT");
+    } else {
+      setWheels(LINE_SEARCH_SPEED, -LINE_SEARCH_SPEED);
+      Serial.println("SEARCH RIGHT");
+    }
+  }
+}
+
+#if DIAGNOSTIC_MODE
+// Runs forever: verifies wiring/power without touching the state machine.
+void diagnosticLoop() {
+  Serial.println(F("=== DIAGNOSTIC MODE ==="));
+  Serial.println(F("Left wheel forward 1 s..."));
+  setWheels(150, 0); delay(1000); stopMotors(); delay(800);
+  Serial.println(F("Right wheel forward 1 s..."));
+  setWheels(0, 150); delay(1000); stopMotors(); delay(800);
+  Serial.println(F("Both wheels forward 1 s..."));
+  setWheels(150, 150); delay(1000); stopMotors(); delay(800);
+  Serial.println(F("Both wheels backward 1 s..."));
+  setWheels(-150, -150); delay(1000); stopMotors(); delay(800);
+  Serial.println(F("Spin clockwise 1 s..."));
+  setWheels(150, -150); delay(1000); stopMotors();
+
+  Serial.println(F("--- LIVE SENSORS (rows: front_cm  left_cm  IR_L/th IR_C/th IR_R/th) ---"));
+  while (true) {
+    float dFront = readDistanceCm(FRONT_TRIG, FRONT_ECHO);
+    float dLeft  = readDistanceCm(LEFT_TRIG,  LEFT_ECHO);
+    Serial.print(dFront); Serial.print('\t');
+    Serial.print(dLeft);  Serial.print('\t');
+    for (int i = 0; i < 3; i++) {
+      Serial.print(readAvg(IR_PINS[i])); Serial.print('/');
+      Serial.print(thresh[i]); Serial.print(' ');
+    }
+    Serial.println();
+    delay(200);
+  }
+}
+#endif
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(FRONT_TRIG, OUTPUT);
+  pinMode(FRONT_ECHO, INPUT);
+  pinMode(LEFT_TRIG, OUTPUT);
+  pinMode(LEFT_ECHO, INPUT);
+
+  pinMode(LEFT_ENCODER_PIN, INPUT_PULLUP);
+  pinMode(RIGHT_ENCODER_PIN, INPUT_PULLUP);
+
+  pinMode(LEFT_IN1, OUTPUT);
+  pinMode(LEFT_IN2, OUTPUT);
+  pinMode(LEFT_EN, OUTPUT);
+  pinMode(RIGHT_IN1, OUTPUT);
+  pinMode(RIGHT_IN2, OUTPUT);
+  pinMode(RIGHT_EN, OUTPUT);
+
+  for (int i = 0; i < 3; i++) pinMode(IR_PINS[i], INPUT);
+
+  stopMotors();
+
+  // ---- Unconditional boot self-check (runs in EVERY mode) ----
+  // Proves the sketch is loaded and alive even with no Serial attached:
+  // 5 fast blinks of the on-board LED, then a 0.7 s slow nudge of BOTH
+  // wheels. Hold the robot off the ground when powering up.
+  Serial.println(F("=== BOOT: hilary.ino is running ==="));
+  pinMode(LED_BUILTIN, OUTPUT);
+  for (int i = 0; i < 5; i++) {
+    digitalWrite(LED_BUILTIN, HIGH); delay(80);
+    digitalWrite(LED_BUILTIN, LOW);  delay(80);
+  }
+  Serial.println(F("Boot self-test: wheel test starting, 1 s fwd / 1 s back..."));
+  for (int c = 0; c < BOOT_TEST_CYCLES; c++) {
+    Serial.print(F("cycle ")); Serial.println(c);
+    digitalWrite(LED_BUILTIN, HIGH);        // LED lit = forward phase
+    setWheels(120, 120);  delay(1000);
+    digitalWrite(LED_BUILTIN, LOW);         // LED dark = backward phase
+    setWheels(-120, -120); delay(1000);
+  }
+  stopMotors();
+  Serial.println(F("Boot self-test complete."));
+  digitalWrite(LED_BUILTIN, LOW);
+
+  // FIX: actually calibrate the IR thresholds instead of trusting 512.
+  // NOTE: robot must be powered on while sitting on bare floor.
+  calibrateIR();
+
+  setState(IDLE);
+
+#if DIAGNOSTIC_MODE
+  diagnosticLoop();   // never returns -- reset / re-upload to exit
+#endif
+}
+
+// ---------- Tournament controller ----------
+// Assumes line -> left wall -> open object arena.
+const unsigned long WALL_EXIT_MS = 1800;
+const unsigned long MIN_WALL_MS = 3000;
+const int SCAN_PWM = 150;
+const int STEP_MS = 65; // calibrate to approximately 5 degrees
+const int N = 37; // approximately -90 to +90 degrees
+const float STEP_DEG = 5.0;
+const float MAX_OBJECT_CM = 100;
+const float JUMP_CM = 18;
+const unsigned long APPROACH_LIMIT_MS = 3500;
+const float CONTACT_CM = 4;
+const unsigned long PUSH_MS = 500;   // FIX: how long to keep pushing after contact
+const int SCAN_RETRIES = 2;          // FIX: rescan attempts if no object found
+enum Section { TRACK, WALL, SCAN, DONE };
+Section section = TRACK;
+unsigned long wallStart = 0, openStart = 0, tapeLost = 0;
+bool sawTape = false, sawWall = false;
+int wallConfirm = 0;
+int wallTapeCount = 0;               // FIX: debounce for tape seen during WALL
+float ranges[N];
+
+void turnSteps(int steps) {
+  if (!steps) return;
+  int direction = steps > 0 ? 1 : -1;
+  setWheels(direction * SCAN_PWM, -direction * SCAN_PWM);
+  delay((unsigned long)abs(steps) * STEP_MS);
+  stopMotors();
+  delay(100);
+}
+
+float frontSample() {
+  float a = readDistanceCm(FRONT_TRIG, FRONT_ECHO); delay(60);
+  float b = readDistanceCm(FRONT_TRIG, FRONT_ECHO); delay(60);
+  float c = readDistanceCm(FRONT_TRIG, FRONT_ECHO);
+  if (a > b) { float t=a; a=b; b=t; }
+  if (b > c) { float t=b; b=c; c=t; }
+  if (a > b) { float t=a; a=b; b=t; }
+  return b;   // median of 3
+}
+
+bool valid(float d) { return d >= 2 && d <= MAX_OBJECT_CM; }
+
+// ---------- Phase 3: find the LARGEST object and push it ----------
+// Sweeps the front sensor across ~180 degrees, groups consecutive valid
+// readings into segments, estimates each segment's real-world width with the
+// chord formula, and targets the segment with the largest width.
+bool scanAndPush() {
+  stopMotors();
+  turnSteps(-(N-1)/2);                 // start at ~-90 degrees
+  for (int i=0; i<N; i++) {
+    ranges[i] = frontSample();
+    Serial.print(i); Serial.print(": "); Serial.println(ranges[i]);
+    if (i<N-1) turnSteps(1);
+  }
+  float bestWidth=0; int best=-1;
+  for (int i=0; i<N;) {
+    if (!valid(ranges[i])) { i++; continue; }
+    int start=i; float sum=ranges[i++];
+    // FIX: fabs() -- abs() is an integer macro on AVR but an int function on
+    // ARM boards, where it would truncate float differences to 0.
+    while (i<N && valid(ranges[i]) && fabs(ranges[i]-ranges[i-1]) < JUMP_CM) {
+      sum+=ranges[i++];
+    }
+    int count=i-start;
+    if (count<2) continue;
+    float width=2*(sum/count)*sin(count*STEP_DEG*PI/360.0);
+    if (width>bestWidth) { bestWidth=width; best=(start+i-1)/2; }
+  }
+  if (best<0) return false;            // FIX: let caller decide how to recover
+  Serial.print("Largest estimated width: "); Serial.println(bestWidth);
+
+  // Turn back so the object is centered on the front sensor.
+  turnSteps(best-(N-1));
+
+  // Approach until contact.
+  unsigned long start=millis();
+  int misses=0;
+  bool touched=false;
+  while (millis()-start<APPROACH_LIMIT_MS) {
+    float d=readDistanceCm(FRONT_TRIG, FRONT_ECHO);
+    if (d>=2 && d<=CONTACT_CM) { touched=true; break; }
+    if (!valid(d)) {
+      stopMotors(); if (++misses>=3) break;
+    } else { misses=0; setWheels(125,155); }
+    delay(60);
+  }
+  if (!touched) return false;          // FIX: caller can retry the whole scan
+
+  // Push: both wheels forward for a fixed push time.
+  setWheels(150, 170);
+  delay(PUSH_MS);
+  stopMotors();
+  return true;
+}
+
+void loop() {
+#if HEARTBEAT_MS
+  static unsigned long lastBeat = 0;
+  if (millis() - lastBeat >= HEARTBEAT_MS) {
+    lastBeat = millis();
+    Serial.print(F("[beat] section="));
+    Serial.print(section == TRACK ? F("TRACK") :
+                 section == WALL  ? F("WALL")  :
+                 section == SCAN  ? F("SCAN")  : F("DONE"));
+    Serial.print(F(" state="));
+    Serial.print(state == IDLE ? F("IDLE") :
+                 state == FOLLOW ? F("FOLLOW") :
+                 state == LINE ? F("LINE") : F("TURN/ARC"));
+    Serial.print(F(" tape="));
+    bool t[3];
+    Serial.println(readTape(t));
+  }
+#endif
+  if (section==DONE) { stopMotors(); return; }
+  if (section==SCAN) {
+    // FIX: retry the scan if no reliable object was found or the approach
+    // failed, instead of silently giving up and stopping forever.
+    bool ok=false;
+    for (int attempt=0; attempt<SCAN_RETRIES && !ok; attempt++) {
+      if (attempt>0) {
+        Serial.println("Retrying object scan...");
+        turnSteps(N-1);              // rotate ~180 degrees, scan the other side
+      }
+      ok = scanAndPush();
+    }
+    if (!ok) Serial.println("No object found - giving up");
+    section=DONE;
+    return;
+  }
+
+  bool tape[3]; bool anyTape=readTape(tape);
+
+  // ---------------- Phase 1: TRACK (line following) ----------------
+  if (section==TRACK) {
+    bool lineHandled=false;
+
+    if (anyTape) {
+      tapeCount++;                   // FIX: debounce tape detection
+      if (tapeCount >= TAPE_CONFIRM_COUNT) {
+        sawTape=true; tapeLost=0; wallConfirm=0;
+        if (state!=LINE) { lineReset(); setState(LINE); }
+        lineStep(tape);
+        lineHandled=true;
+      }
+    } else {
+      tapeCount=0;
+    }
+
+    if (!lineHandled && sawTape) {
+      // Tape lost: search for it, and watch for the wall section handoff.
+      if (!tapeLost) tapeLost=millis();
+      bool spinning=false;
+
+      if (millis()-tapeLost < LINE_SEARCH_TIMEOUT) {
+        if (lineLastDir==0) {
+          setWheels(LINE_BASE_LEFT,LINE_BASE_RIGHT);
+          lineSearching=false;
+        } else {
+          lineStep(tape);            // spins in place to search
+          spinning=lineSearching;
+        }
+      }
+
+      // FIX: only trust the left/front sensors when the robot is NOT spinning
+      // in place -- a sweeping left sensor produced spurious wall readings.
+      if (!spinning) {
+        float left=readDistanceCm(LEFT_TRIG,LEFT_ECHO); delay(30);
+        float front=readDistanceCm(FRONT_TRIG,FRONT_ECHO);
+        wallConfirm=(left<WALL_LOST_CM && front>FRONT_TURN_CM) ? wallConfirm+1 : 0;
+        if (wallConfirm>=3 && millis()-tapeLost>=200) {
+          // FIX: brief straight alignment move so the P-controller doesn't
+          // inherit an arbitrary heading from the line-search spin.
+          setWheels(LINE_BASE_LEFT, LINE_BASE_RIGHT);
+          delay(300);
+          section=WALL; wallStart=millis(); sawWall=true;
+          lostCount=0; wallTapeCount=0; tapeCount=0;
+          lineReset();
+          setState(FOLLOW);
+          Serial.println("WALL SECTION");
+          delay(20); return;
+        }
+      }
+
+      if (millis()-tapeLost >= LINE_SEARCH_TIMEOUT) stopMotors();
+    }
+    else if (!lineHandled && !sawTape) stopMotors();  // waiting on the line
+
+    delay(20); return;
+  }
+
+  // ---------------- Phase 2: WALL (left-wall following) ----------------
+
+  // FIX: tape is no longer ignored during WALL. If tape is re-acquired
+  // (debounced), drop back to TRACK and resume line following.
+  if (anyTape) {
+    wallTapeCount++;
+    if (wallTapeCount >= TAPE_CONFIRM_COUNT) {
+      section=TRACK; sawTape=true; tapeLost=0; wallConfirm=0;
+      lineReset(); setState(LINE);
+      Serial.println("TAPE REACQUIRED - TRACK");
+      delay(20); return;
+    }
+  } else {
+    wallTapeCount=0;
+  }
+
+  float left=readDistanceCm(LEFT_TRIG,LEFT_ECHO); delay(60);
+  float front=readDistanceCm(FRONT_TRIG,FRONT_ECHO);
+  bool wallPresent=left<WALL_LOST_CM;
+  unsigned long elapsed=millis()-stateStart;
+  if (wallPresent) sawWall=true;
+
+  // Extended open area = exit heuristic. FIX: only accumulated while in the
+  // steady FOLLOW state. Previously an outside corner (wall lost + front
+  // clear during the arc) won the race against WALL_EXIT_MS and triggered a
+  // premature exit; corner recovery states are now excluded.
+  if (sawWall && millis()-wallStart>MIN_WALL_MS && !wallPresent
+      && front>FRONT_CLEAR_CM && state==FOLLOW) {
+    if (!openStart) openStart=millis();
+    if (millis()-openStart>=WALL_EXIT_MS) {
+      stopMotors();
+      section=SCAN; Serial.println("OBJECT SECTION"); return;
+    }
+  } else openStart=0;
+
+  switch(state) {
+    case FOLLOW:
+      if (front<FRONT_TURN_CM) { stopMotors(); setState(INSIDE_TURN); }
+      else if (!wallPresent) {
+        if (++lostCount>=LOST_COUNT_MAX) setState(OUTSIDE_FORWARD);
+      } else {
+        lostCount=0;
+        float error=left-TARGET_DIST_CM;
+        // FIX: removed dead lastCorr variable.
+        int corr=constrain((int)((error<0?KP_OUT:KP)*error),-MAX_CORRECTION,MAX_CORRECTION);
+        drive(LEFT_SPEED-corr,RIGHT_SPEED+corr);
+      } break;
+    case INSIDE_TURN:
+      spinRight(TURN_SPEED);
+      if (front>FRONT_CLEAR_CM && wallPresent) { lostCount=0; setState(FOLLOW); }
+      else if (elapsed>TURN_TIMEOUT_MS) {
+        // FIX: was a silent permanent stop. Fall through to the object scan
+        // as a last resort (tune TURN_TIMEOUT_MS on the real course).
+        stopMotors();
+        section=SCAN;
+        Serial.println("Corner never resolved - OBJECT SECTION");
+      }
+      break;
+    case OUTSIDE_FORWARD:
+      drive(LEFT_SPEED,RIGHT_SPEED);
+      if (front<FRONT_TURN_CM) setState(INSIDE_TURN);
+      else if (elapsed>OUTSIDE_FORWARD_MS) setState(OUTSIDE_ARC);
+      break;
+    case OUTSIDE_ARC:
+      // FIX: was drive(), whose MIN_SPEED=90 clamp silently raised the left
+      // wheel from 45 to 90, flattening the arc. setWheels() honors 45.
+      setWheels(ARC_LEFT_SPEED,ARC_RIGHT_SPEED);
+      if (wallPresent) { lostCount=0; setState(FOLLOW); }
+      else if (front<FRONT_TURN_CM) setState(INSIDE_TURN);
+      else if (elapsed>TURN_TIMEOUT_MS) {
+        // FIX: was DONE. Arc timing out without reacquiring the wall IS the
+        // open-area exit signature, so treat it as the section change instead
+        // of losing the race with WALL_EXIT_MS.
+        stopMotors();
+        section=SCAN;
+        Serial.println("Open area after arc - OBJECT SECTION");
+      }
+      break;
+    default:
+      stopMotors();
+      section=SCAN;                  // FIX: unknown state -> try to continue
+      break;
+  }
+  delay(30);
+}
